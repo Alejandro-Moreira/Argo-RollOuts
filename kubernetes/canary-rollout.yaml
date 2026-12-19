@@ -1,19 +1,8 @@
-apiVersion: v1
-kind: Service
-metadata:
-  name: canary-service
-spec:
-  selector:
-    app: canary-app
-  ports:
-    - protocol: TCP
-      port: 80
-      targetPort: 80
----
 apiVersion: argoproj.io/v1alpha1
 kind: Rollout
 metadata:
   name: canary-app
+  namespace: app-rollouts
 spec:
   replicas: 5
   revisionHistoryLimit: 2
@@ -44,4 +33,3 @@ spec:
         - setWeight: 80
         - pause: {}
         - setWeight: 100
-        - pause: {}

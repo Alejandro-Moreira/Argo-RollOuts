@@ -1,0 +1,217 @@
+================================================================================
+GUIA PASO A PASO PARA DEMOSTRACION EN VIVO - ARGO ROLLOUTS (WINDOWS CMD)
+Proyecto: Despliegue Progresivo (Canary, Rollback y Blue-Green)
+Namespace: app-rollouts
+================================================================================
+
+--------------------------------------------------------------------------------
+PASO 0: PREPARAR LAS VENTANAS DE CMD Y LAS RUTAS (PATH)
+--------------------------------------------------------------------------------
+Abre tres ventanas nuevas de Simbolo del sistema (CMD):
+  - VENTANA 1 (Principal): Comandos de despliegue y promocion.
+  - VENTANA 2 (Canary/Active): navegador y validacion de servicios.
+  - VENTANA 3 (Preview): navegador y validacion de Preview.
+
+En las tres ventanas, ejecuta:
+
+cd /d "C:\Users\morei\OneDrive\Escritorio\Argo-RollOuts"
+set PATH=%PATH%;C:\Users\morei\AppData\Local\Microsoft\WinGet\Packages\Kubernetes.kind_Microsoft.Winget.Source_8wekyb3d8bbwe;%USERPROFILE%\bin
+
+Esto habilita los comandos kind y kubectl argo rollouts.
+
+IMPORTANTE: Para que los tres NodePort abran directamente en Windows, el
+cluster debe crearse con kubernetes\kind-config.yaml. Los mapeos no se pueden
+agregar al cluster actual sin recrearlo; recrearlo elimina todos sus recursos.
+La recreacion autorizada usa:
+
+kind delete cluster --name argocd-cluster
+kind create cluster --name argocd-cluster --config kubernetes\kind-config.yaml
+
+Despues de recrear Kind, instala Argo Rollouts nuevamente:
+
+kubectl create namespace argo-rollouts
+kubectl apply --server-side -n argo-rollouts -f https://github.com/argoproj/argo-rollouts/releases/download/v1.10.2/install.yaml
+kubectl get crd rollouts.argoproj.io
+
+--------------------------------------------------------------------------------
+PASO 1: LIMPIEZA TOTAL Y CARGA DE IMAGENES EN KIND
+--------------------------------------------------------------------------------
+1.1 Borrar los recursos anteriores y recrear el entorno limpio:
+
+kubectl delete namespace app-rollouts --ignore-not-found
+kubectl wait --for=delete namespace/app-rollouts --timeout=60s
+kubectl delete service web-service -n default --ignore-not-found
+
+El Service web-service pertenece a la configuracion anterior y puede reservar
+el puerto 30080 aunque ya no tenga pods asociados.
+
+1.2 Construir las imagenes v1 (Azul) y v2 (Verde):
+
+docker build -t mi-aplicacion:v1 --build-arg VERSION=v1 ./app
+docker build -t mi-aplicacion:v2 --build-arg VERSION=v2 ./app
+
+1.3 Cargar ambas imagenes dentro del nodo de Kind:
+
+kind load docker-image mi-aplicacion:v1 --name argocd-cluster
+kind load docker-image mi-aplicacion:v2 --name argocd-cluster
+
+Verificacion: Debe completar la carga sin errores.
+
+--------------------------------------------------------------------------------
+PASO 2: ESTRATEGIA CANARY - DESPLIEGUE PROGRESIVO (20% AL 100%)
+--------------------------------------------------------------------------------
+2.1 Crear Namespace, Service NodePort y Rollout Canary:
+
+kubectl apply -f kubernetes\namespace.yaml
+kubectl apply -f kubernetes\canary-service.yaml
+kubectl apply -f kubernetes\canary-rollout.yaml
+
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+Verificacion: Estado Healthy, mi-aplicacion:v1 (stable), 5 pods Running.
+No ejecutes el comando para crear el Rollout si el comando anterior del Service
+muestra un error. El NodePort 30080 esta publicado por la configuracion actual
+de Kind y permite abrir Canary directamente desde Windows.
+
+Los recursos estan separados en:
+  - namespace.yaml
+  - canary-service.yaml
+  - canary-rollout.yaml
+
+Abre Canary directamente en el navegador:
+
+http://localhost:30080
+
+Debe verse AZUL ("Aplicacion funcionando correctamente"). Al avanzar las
+versiones, el NodePort permanece disponible y solo hay que recargar la pagina.
+
+2.2 Iniciar actualizacion a v2 - Etapa 20%:
+
+kubectl argo rollouts set image canary-app aplicacion=mi-aplicacion:v2 -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+Verificacion: Estado Paused / CanaryPauseStep, Step 1/9, SetWeight 20:
+1 pod v2 y 4 pods v1.
+
+2.3 Promover manualmente etapa por etapa:
+
+-- Avanzar al 40% (2 pods v2 / 3 pods v1):
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+-- Avanzar al 60% (3 pods v2 / 2 pods v1):
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+-- Avanzar al 80% (4 pods v2 / 1 pod v1):
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+-- Avanzar al 100% (el rollout completa automaticamente):
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+Recarga:
+  - http://localhost:30080.
+
+Ahora debe verse VERDE.
+
+--------------------------------------------------------------------------------
+PASO 3: ROLLBACK EN CANARY (REGRESAR DE V2 A V1)
+--------------------------------------------------------------------------------
+Ejecutar undo UNA SOLA VEZ:
+
+kubectl argo rollouts undo canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+Importante: No ejecutar undo dos veces seguidas.
+
+Promover cuatro veces para regresar v1 al 100%:
+
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
+
+Verificacion: Estado Healthy, Step 9/9, mi-aplicacion:v1 (stable) con 5 pods.
+Recarga el navegador: nuevamente debe verse AZUL.
+
+--------------------------------------------------------------------------------
+PASO 4: ESTRATEGIA BLUE-GREEN (ACTIVE VS PREVIEW Y ROLLBACK)
+--------------------------------------------------------------------------------
+4.1 Desplegar los Services NodePort y el Rollout Blue-Green:
+
+kubectl apply -f kubernetes\blue-green-active-service.yaml
+kubectl apply -f kubernetes\blue-green-preview-service.yaml
+kubectl apply -f kubernetes\blue-green-rollout.yaml
+
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
+
+Los recursos estan separados en:
+  - blue-green-active-service.yaml
+  - blue-green-preview-service.yaml
+  - blue-green-rollout.yaml
+
+Verificacion: Estado Healthy, mi-aplicacion:v1 (stable, active) con 3 pods.
+
+Los NodePort estan publicados directamente por Kind:
+  - Active: http://localhost:31081
+  - Preview: http://localhost:31082
+
+Abre estas direcciones en el navegador. Al promover una version, recarga la
+pagina. No uses port-forward: queda conectado a un pod concreto y puede fallar
+cuando Argo Rollouts reemplace ese pod.
+
+4.2 Desplegar v2 en Preview sin afectar produccion:
+
+kubectl argo rollouts set image bluegreen-app aplicacion=mi-aplicacion:v2 -n app-rollouts
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
+
+Verificacion: Estado Paused / BlueGreenPause, Current: 6 pods.
+
+En el navegador:
+  - Active sigue mostrando AZUL (v1).
+  - Preview muestra VERDE (v2).
+
+4.3 Promover v2 a produccion:
+
+kubectl argo rollouts promote bluegreen-app -n app-rollouts
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
+
+Verificacion: mi-aplicacion:v2 pasa a (stable, active) y v1 entra en delay:30s.
+Recarga:
+  - http://localhost:31081
+
+Ahora produccion debe verse VERDE.
+
+4.4 Rollback en Blue-Green - regresar de v2 a v1:
+
+kubectl argo rollouts undo bluegreen-app -n app-rollouts
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
+
+Verifica que exista Paused / BlueGreenPause con v1 en preview.
+
+Promueve v1 para que vuelva a ser active:
+
+kubectl argo rollouts promote bluegreen-app -n app-rollouts
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
+
+Verificacion: Estado Healthy, mi-aplicacion:v1 (stable, active).
+Recarga Active:
+  - http://localhost:31081
+
+Debe regresar a AZUL.
+
+--------------------------------------------------------------------------------
+COMANDOS UTILES
+--------------------------------------------------------------------------------
+
+kubectl get namespace
+kubectl get all -n app-rollouts
+kubectl get services -n app-rollouts
+kubectl get rollouts -n app-rollouts
+kubectl describe service canary-service -n app-rollouts
+kubectl describe service bluegreen-active -n app-rollouts
+kubectl describe service bluegreen-preview -n app-rollouts
+================================================================================

@@ -8,7 +8,7 @@ Proyecto de la materia **Procesos de Software** (UDLA, Quito). Implementa un des
 |---|---|
 | Usar `Rollout` en lugar de `Deployment` | `canary-app` y `bluegreen-app` son recursos `kind: Rollout` (`argoproj.io/v1alpha1`) |
 | Canary con incrementos de 20 % | Pesos 20, 40, 60, 80 y 100 sobre 5 réplicas (1 pod = 20 %) |
-| Pausas entre etapas | Un `pause` después de cada `setWeight` |
+| Pausas entre etapas | Un `pause` después de 20, 40, 60 y 80 %; 100 % completa el rollout |
 | Pausa que permita validar manualmente | `pause: {}` (sin límite de tiempo): la pausa dura hasta que se ejecuta `promote` |
 | Imágenes distintas para v1 y v2 | `mi-aplicacion:v1` (fondo azul) y `mi-aplicacion:v2` (fondo verde) |
 | Promoción manual | `kubectl argo rollouts promote` en cada etapa; en Blue-Green `autoPromotionEnabled: false` |
@@ -27,8 +27,13 @@ Argo rollouts/
 │   ├── v1/index.html       # versión 1: fondo azul (#1565c0)
 │   └── v2/index.html       # versión 2: fondo verde (#2e7d32)
 ├── kubernetes/
-│   ├── canary.yaml         # Service canary-service + Rollout canary-app
-│   └── blue-green.yaml     # Services bluegreen-active/preview + Rollout bluegreen-app
+│   ├── namespace.yaml                  # Namespace app-rollouts
+│   ├── kind-config.yaml                # Publica los NodePorts en Windows
+│   ├── canary-service.yaml             # Service NodePort canary-service
+│   ├── canary-rollout.yaml             # Rollout canary-app
+│   ├── blue-green-active-service.yaml  # Service NodePort bluegreen-active
+│   ├── blue-green-preview-service.yaml # Service NodePort bluegreen-preview
+│   └── blue-green-rollout.yaml         # Rollout bluegreen-app
 └── evidencias/             # capturas de pantalla de la ejecución
 ```
 
@@ -47,6 +52,22 @@ Versiones con las que se probó (Windows, terminal CMD):
 ## Puesta en marcha
 
 ### 1. Seleccionar el clúster
+
+Para que los NodePort funcionen directamente desde Windows, Kind debe crearse
+con los mapeos de `kubernetes\kind-config.yaml`. Los mapeos de puertos no se
+pueden añadir a un clúster Kind ya creado. **Recrear el clúster elimina todos
+sus recursos actuales**; ejecuta estos comandos solo cuando aceptes esa
+pérdida:
+
+```cmd
+kind delete cluster --name argocd-cluster
+kind create cluster --name argocd-cluster --config kubernetes\kind-config.yaml
+```
+
+La configuración publica Canary en `localhost:30080`, Active en
+`localhost:31081` y Preview en `localhost:31082`.
+
+Si el clúster ya fue creado con esta configuración:
 
 ```cmd
 kind get clusters
@@ -106,53 +127,52 @@ strategy:
       - setWeight: 80
       - pause: {}
       - setWeight: 100
-      - pause: {}
 ```
 
 ### Desplegar v1
 
 ```cmd
-kubectl apply -f kubernetes\canary.yaml
-kubectl argo rollouts get rollout canary-app
+kubectl apply -f kubernetes\namespace.yaml
+kubectl apply -f kubernetes\canary-service.yaml
+kubectl apply -f kubernetes\canary-rollout.yaml
+kubectl argo rollouts get rollout canary-app -n app-rollouts
 ```
 
-Estado esperado: `Healthy`, paso 10/10, `mi-aplicacion:v1 (stable)` y 5 pods en ejecución.
+Estado esperado: `Healthy`, paso 9/9, `mi-aplicacion:v1 (stable)` y 5 pods en ejecución.
 
 ### Actualizar a v2
 
 ```cmd
-kubectl argo rollouts set image canary-app aplicacion=mi-aplicacion:v2
-kubectl argo rollouts get rollout canary-app
+kubectl argo rollouts set image canary-app aplicacion=mi-aplicacion:v2 -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
 ```
 
-El Rollout queda en `Paused` (`CanaryPauseStep`) en el paso 1/10 con peso 20: 1 pod de v2 y 4 de v1.
+El Rollout queda en `Paused` (`CanaryPauseStep`) en el paso 1/9 con peso 20: 1 pod de v2 y 4 de v1.
 
 ### Promoción manual
 
 Cada vez que se valide la etapa, se avanza con:
 
 ```cmd
-kubectl argo rollouts promote canary-app
-kubectl argo rollouts get rollout canary-app
+kubectl argo rollouts promote canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
 ```
 
-Se repite hasta llegar al paso 10/10 con v2 como `stable`. Las pausas ocurren en los pasos 1, 3, 5, 7 y 9.
+Se promueve cuatro veces para avanzar desde 20 % hasta 100 %. Al alcanzar 100 %, el rollout completa y v2 pasa a `stable`; no hay una pausa final que deje el Service sin endpoints.
 
 ### Validar visualmente
 
-Para ver qué versión responde se usa `port-forward` a un puerto local libre (ejemplo con 8081):
-
-```cmd
-kubectl port-forward svc/canary-service 8081:80
-```
-
-Abrir `http://localhost:8081`: la página azul es v1 ("Aplicación funcionando correctamente") y la verde es v2 ("VERSIÓN 2 - ACTUALIZADA").
+El clúster Kind de esta guía publica el NodePort Canary `30080` en Windows.
+Abre `http://localhost:30080`: la página azul es v1 ("Aplicación funcionando
+correctamente") y la verde es v2 ("VERSIÓN 2 - ACTUALIZADA"). Durante Canary,
+recarga la página para ver la versión que esté activa; el NodePort permanece
+disponible aunque se reemplacen pods.
 
 ### Rollback
 
 ```cmd
-kubectl argo rollouts undo canary-app
-kubectl argo rollouts get rollout canary-app
+kubectl argo rollouts undo canary-app -n app-rollouts
+kubectl argo rollouts get rollout canary-app -n app-rollouts
 ```
 
 `undo` crea una nueva revisión con la plantilla anterior (reutiliza el ReplicaSet original de v1) y la despliega con la misma estrategia, por lo que también avanza por etapas con `promote` hasta que v1 vuelve a ser `stable` y el Rollout queda `Healthy`.
@@ -170,28 +190,35 @@ Configuración relevante:
 - `scaleDownDelaySeconds: 30`: los pods anteriores se conservan 30 s tras el cambio antes de reducirlos.
 
 ```cmd
-kubectl apply -f kubernetes\blue-green.yaml
-kubectl argo rollouts get rollout bluegreen-app
+kubectl apply -f kubernetes\blue-green-active-service.yaml
+kubectl apply -f kubernetes\blue-green-preview-service.yaml
+kubectl apply -f kubernetes\blue-green-rollout.yaml
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
 
-kubectl argo rollouts set image bluegreen-app aplicacion=mi-aplicacion:v2
-kubectl argo rollouts get rollout bluegreen-app
+kubectl argo rollouts set image bluegreen-app aplicacion=mi-aplicacion:v2 -n app-rollouts
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
 ```
 
 Tras `set image` el Rollout queda `Paused` (`BlueGreenPause`): v1 sigue como `stable, active`, v2 aparece como `preview` y hay 6 pods (3 + 3). Se revisa v2 por `bluegreen-preview` y se promueve:
 
 ```cmd
-kubectl argo rollouts promote bluegreen-app
-kubectl argo rollouts get rollout bluegreen-app
-kubectl get pods -l app=bluegreen-app
+kubectl argo rollouts promote bluegreen-app -n app-rollouts
+kubectl argo rollouts get rollout bluegreen-app -n app-rollouts
+kubectl get pods -n app-rollouts -l app=bluegreen-app
 ```
 
 Después de promover, v2 pasa a `stable, active`, la revisión anterior muestra una cuenta regresiva (`delay:…s`) y luego queda `ScaledDown`; solo permanecen los 3 pods de v2.
+
+Los NodePort Blue-Green están publicados directamente por Kind:
+
+- Active: `http://localhost:31081`
+- Preview: `http://localhost:31082`
 
 ## Resultados
 
 | Prueba | Resultado |
 |---|---|
-| Canary 20 → 100 % | v2 pasó de 1 a 5 pods en cinco etapas con promoción manual; el Rollout terminó `Healthy` con v2 `stable` |
+| Canary 20 → 100 % | v2 pasó de 1 a 5 pods con cuatro pausas intermedias y promoción manual; el Rollout terminó `Healthy` con v2 `stable` |
 | Rollback con `undo` | Se recuperó v1 y el Rollout terminó `Healthy` con 5 pods de v1 |
 | Blue-Green | v2 se validó en preview, se promovió y quedó como versión activa; v1 se redujo a los 30 s |
 
